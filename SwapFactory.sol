@@ -5,53 +5,26 @@ import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
-error InvalidPrice();
-error StalePrice();
-error Unauthorized();
-error InvalidStatus();
-error InsufficientBalance();
-error VaultNotApproved();
-error ParamsOutOfRange();
+import "./IInterfaces.sol";
+import "./Types.sol";
 
-interface IOracle {
-    function latestPrice(address asset) external view returns (uint256 price, uint256 updatedAt);
-}
-
-interface IERC4626 {
-    function asset() external view returns (address);
-    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
-    function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
-    function previewRedeem(uint256 shares) external view returns (uint256 assets);
-}
-
+/**
+ * @title SwapFactory
+ * @notice Manages synthetic swap positions with ERC-4626 reserve yield optimization.
+ */
 contract SwapFactory is Ownable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
+    // --- Constants ---
     uint256 public constant BPS_DENOMINATOR = 10_000;
     uint256 public constant WAD = 1e18;
 
-    enum Status { None, Active, Settled }
-
-    struct Position {
-        address buyer;
-        address counterparty;
-        address asset;
-        address reserveVault;
-        uint256 size;           // 18-decimal fixed point
-        uint256 entryPrice;     // 18-decimal fixed point
-        uint256 margin;         // liquid settlement tokens
-        uint256 reserve;        // liquid settlement tokens
-        uint256 principalInVault; 
-        uint256 vaultShares;
-        uint64 expiration;
-        Status status;
-    }
-
+    // --- State Variables ---
     IERC20 public immutable stablecoin;
     IOracle public immutable oracle;
 
     uint256 public freshnessThreshold;
-    uint256 public safetyGamma; // in BPS
+    uint256 public safetyGamma; // In basis points
 
     mapping(address => uint8) public oracleDecimals;
     mapping(address => bool) public approvedVaults;
@@ -75,6 +48,8 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         safetyGamma = _gamma;
     }
 
+
+
     function configureAsset(address asset, uint8 decimals) external onlyOwner {
         if (decimals > 18) revert ParamsOutOfRange();
         oracleDecimals[asset] = decimals;
@@ -85,6 +60,20 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         approvedVaults[vault] = approved;
     }
 
+    function setFreshnessThreshold(uint256 _newThreshold) external onlyOwner {
+        freshnessThreshold = _newThreshold;
+    }
+
+
+
+    /**
+     * @notice Opens a new synthetic position.
+     * @param asset The address of the asset to track via oracle.
+     * @param counterparty The address that receives the loss if the buyer goes underwater.
+     * @param collateral Total amount of stablecoin provided by the buyer.
+     * @param marginRatioBps The portion of collateral held as liquid margin (rest goes to reserve).
+     * @param duration Duration until expiration in seconds.
+     */
     function openPosition(
         address asset,
         address counterparty,
@@ -97,6 +86,7 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         uint256 entryPrice = _getFreshPrice(asset, 0);
         stablecoin.safeTransferFrom(msg.sender, address(this), collateral);
 
+        // size (q) = Collateral / Entry Price
         uint256 size = (collateral * WAD) / entryPrice;
         uint256 marginAmount = (collateral * marginRatioBps) / BPS_DENOMINATOR;
 
@@ -119,6 +109,9 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         emit PositionOpened(id, msg.sender, collateral, size);
     }
 
+    /**
+     * @notice Deploys liquid reserve into an approved yield-bearing vault.
+     */
     function allocateReserve(uint256 id, address vault, uint256 amount) external nonReentrant {
         Position storage pos = positions[id];
 
@@ -138,6 +131,9 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         emit ReserveAllocated(id, vault, amount);
     }
 
+    /**
+     * @notice Emergency/Safety trigger to pull funds from vault if value drops below gamma threshold.
+     */
     function checkSafety(uint256 id) external nonReentrant {
         Position storage pos = positions[id];
         if (pos.status != Status.Active || pos.vaultShares == 0) return;
@@ -146,10 +142,13 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         uint256 threshold = (pos.principalInVault * (BPS_DENOMINATOR - safetyGamma)) / BPS_DENOMINATOR;
 
         if (currentVal < threshold) {
-            _unwindVault(pos);
+            _unwindVault(pos, id);
         }
     }
 
+    /**
+     * @notice Settles the position after expiration based on the payoff formula.
+     */
     function settlePosition(uint256 id) external nonReentrant {
         Position storage pos = positions[id];
         if (pos.status != Status.Active) revert InvalidStatus();
@@ -157,10 +156,12 @@ contract SwapFactory is Ownable, ReentrancyGuard {
 
         uint256 exitPrice = _getFreshPrice(pos.asset, pos.expiration);
 
+        // Realize all vault funds before calculating final balances
         if (pos.vaultShares > 0) {
-            _unwindVault(pos);
+            _unwindVault(pos, id);
         }
 
+        // Payoff = size * (exitPrice - entryPrice)
         int256 payoff = int256((pos.size * exitPrice) / WAD) - int256((pos.size * pos.entryPrice) / WAD);
         
         uint256 totalCollateral = pos.margin + pos.reserve;
@@ -173,6 +174,7 @@ contract SwapFactory is Ownable, ReentrancyGuard {
             toBuyer = totalCollateral - toCounterparty;
         }
 
+        // State update before transfers (CEI pattern)
         pos.margin = 0;
         pos.reserve = 0;
         pos.status = Status.Settled;
@@ -183,17 +185,37 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         emit PositionSettled(id, payoff, toBuyer);
     }
 
-    function _unwindVault(Position storage pos) internal {
+
+
+    function getPositionCollateral(uint256 id) external view returns (uint256) {
+        Position storage pos = positions[id];
+        uint256 reserveVal = pos.reserve;
+        if (pos.vaultShares > 0) {
+            reserveVal += IERC4626(pos.reserveVault).previewRedeem(pos.vaultShares);
+        }
+        return pos.margin + reserveVal;
+    }
+
+
+    /**
+     * @dev Pulls assets back from ERC-4626 and updates liquid reserve.
+     */
+    function _unwindVault(Position storage pos, uint256 id) internal {
         uint256 shares = pos.vaultShares;
+        address vault = pos.reserveVault;
+
         pos.vaultShares = 0;
         pos.principalInVault = 0;
         
-        uint256 redeemed = IERC4626(pos.reserveVault).redeem(shares, address(this), address(this));
+        uint256 redeemed = IERC4626(vault).redeem(shares, address(this), address(this));
         pos.reserve += redeemed;
         
-        emit ReserveWithdrawn(nextPositionId, redeemed); // nextPositionId is a placeholder logic here
+        emit ReserveWithdrawn(id, redeemed);
     }
 
+    /**
+     * @dev Fetches oracle price, validates freshness, and normalizes to 18 decimals.
+     */
     function _getFreshPrice(address asset, uint256 minTs) internal view returns (uint256) {
         (uint256 price, uint256 ts) = oracle.latestPrice(asset);
         
@@ -202,6 +224,8 @@ contract SwapFactory is Ownable, ReentrancyGuard {
         if (block.timestamp - ts > freshnessThreshold) revert StalePrice();
 
         uint8 decimals = oracleDecimals[asset];
+        if (decimals == 0) revert ParamsOutOfRange(); // Ensure asset was configured
+
         return (decimals == 18) ? price : price * (10 ** (18 - decimals));
     }
 }
